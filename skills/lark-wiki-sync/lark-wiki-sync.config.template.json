@@ -1,5 +1,6 @@
 {
   "feishuDomain": "your-tenant.feishu.cn",
+  "wikiSpaceId": "",
   "notifyChatIds": [],
   "docs": [
     {
@@ -10,7 +11,7 @@
     {
       "name": "README",
       "path": "README.md",
-      "wikiToken": "另一个wikiToken",
+      "wikiToken": "",
       "title": "项目说明文档"
     }
   ]

@@ -1,13 +1,14 @@
 ---
 name: lark-wiki-sync
 description: >
-  通过 lark-cli 将本地 Markdown 文档（CHANGELOG、README 等）批量同步到飞书知识库 wiki 文档。
-  以 bot 身份写入，支持 monorepo 多文档场景。涉及 lark-wiki-sync.config.json、
+  通过 lark-cli 将本地 Markdown 文档（CHANGELOG、README、技术文档等）批量同步到飞书知识库 wiki 文档。
+  以 bot 身份写入，支持 monorepo 多文档、多仓库共享同一 Index 导航页、
+  wikiToken 为空时自动创建 wiki 节点。涉及 lark-wiki-sync.config.json、
   sync:wiki、飞书文档同步、wiki token 时使用。
 slug: lark-wiki-sync
 displayName: 飞书文档同步
-summary: 通过 lark-cli 把本地 Markdown 文档批量同步到飞书知识库 wiki 文档
-version: 0.1.0
+summary: 通过 lark-cli 把本地 Markdown 文档批量同步到飞书知识库 wiki 文档，支持自动建节点
+version: 0.2.0
 license: MIT
 tags: [飞书, 知识库, 文档同步, wiki, lark]
 homepage: https://github.com/ivestszheng/agent-skills/tree/main/skills/lark-wiki-sync
@@ -21,6 +22,8 @@ homepage: https://github.com/ivestszheng/agent-skills/tree/main/skills/lark-wiki
 
 - 用户要同步 Markdown 文档（CHANGELOG、README 等）到飞书
 - 用户新增了文档，需要配置飞书同步
+- 用户要批量接入一批新文档（脚本可自动创建 wiki 节点并回写 token）
+- 多个仓库共享同一个 Index 导航页，需要分别维护
 - 用户提到 `lark-wiki-sync.config.json` 或 `sync:wiki`
 - 飞书文档权限问题导致同步失败
 
@@ -36,6 +39,28 @@ homepage: https://github.com/ivestszheng/agent-skills/tree/main/skills/lark-wiki
    lark-cli wiki +member-add --space-id <space_id> \
      --member-id <appId> --member-type appid --member-role admin --as user
    ```
+
+## 文档筛选原则（什么适合同步）
+
+批量接入前先从仓库里筛出适合上飞书的文档，判断标准：
+
+**适合同步**（团队需要读到的项目文档）：
+
+- 需求 / 迭代计划 / 版本规划
+- 规范约定（UI 规范、命名规范、开发对齐说明）
+- 盘点报告、接口需求清单、接口缺口与待确认清单
+- 演示脚本、交付模板、安装/自检指南、内容制作规范
+
+**不适合同步**：
+
+- 含账号、密码、密钥等凭据的文档（如「开发环境账号」）——只留在仓库/内部渠道
+- 对外沟通记录（聊天记录、需求沟通纪要）——涉及外部人员原话，不公开到知识库
+- 上游另有 source of truth 的生成物：Apifox 导出的接口文档（含 YAML frontmatter）、
+  语雀导出的 PRD 本地副本、`pnpm sync:api` 等命令生成的产物——同步会造成双头维护
+- AGENTS.md 等 agent 工作指引、TODO / ISSUES 等个人任务清单
+- 超大单文件 HTML demo——不适合转成在线文档，需要分享时直接传附件
+
+> 拿不准时问用户，不要默认全量同步。
 
 ## 文件结构
 
@@ -61,6 +86,7 @@ your-project/
 ```json
 {
   "feishuDomain": "your-tenant.feishu.cn",
+  "wikiSpaceId": "7624067608937090012",
   "notifyChatIds": ["oc_xxxxxxxxxxxxxxxx"],
   "docs": [
     {
@@ -71,7 +97,7 @@ your-project/
     {
       "name": "README",
       "path": "README.md",
-      "wikiToken": "另一个wikiToken",
+      "wikiToken": "",
       "title": "项目说明文档"
     }
   ]
@@ -81,10 +107,11 @@ your-project/
 | 字段 | 必填 | 说明 |
 |------|------|------|
 | `feishuDomain` | 是 | 飞书租户域名（如 `xxx.feishu.cn`） |
+| `wikiSpaceId` | 用 `--create-nodes` 时必填 | 知识库 space_id；`wikiToken` 为空的条目据此自动创建节点。可用 `lark-cli wiki +space-list` 或 `+node-get` 已有节点查询 |
 | `notifyChatIds` | 否 | 通知群聊的 chat_id 数组（`oc_xxx`），可配置多个。配置后，每次有文档实际更新时，AI 会总结变更并发送摘要到这些群。留空数组 `[]` 则不通知 |
-| `docs[].name` | 是 | 显示名，用于日志输出和默认文档标题 |
+| `docs[].name` | 是 | 显示名，用于日志输出和默认文档标题；也是自动建节点时的节点标题 |
 | `docs[].path` | 是 | 相对于项目根目录的 Markdown 文件路径 |
-| `docs[].wikiToken` | 是 | 飞书 wiki 节点 token（URL 中 `/wiki/` 后的部分），空字符串表示跳过 |
+| `docs[].wikiToken` | 否 | 飞书 wiki 节点 token（URL 中 `/wiki/` 后的部分）。留空 `""` 表示待创建：配合 `--create-nodes` 自动建节点并回写；不带该参数则跳过 |
 | `docs[].title` | 否 | 文档标题，默认使用 `name` 的值 |
 
 ## 接入步骤
@@ -125,7 +152,35 @@ pnpm sync:wiki -- --dry-run
 
 # 忽略本地状态，强制全量同步
 pnpm sync:wiki -- --force
+
+# 自动为 wikiToken 为空的条目创建 wiki 节点（回写 config）并同步
+pnpm sync:wiki -- --create-nodes
 ```
+
+### 5. 批量接入新文档（自动建节点）
+
+接入一批新文档时不需要逐个手工建节点：
+
+1. 确认配置里有 `wikiSpaceId`（知识库 space_id，见上文字段表）
+2. 在 `docs[]` 追加条目，`wikiToken` 留空 `""`，`name` 写成想要的飞书文档标题
+3. 运行 `pnpm sync:wiki -- --create-nodes`：
+   - 对每个空 token 条目执行 `lark-cli wiki +node-create --space-id <wikiSpaceId> --title <name> --as bot`
+   - 新节点 token **立即回写** `lark-wiki-sync.config.json`（即使后续同步失败也不丢）
+   - 随后照常解析 obj_token 并 overwrite 同步内容
+4. 按「新增文档时更新 Index 页」把 cite 链接挂到 Index 导航页对应项目章节
+
+> 节点会创建在 space 根级（不指定 parent-node-token），与其他自动同步文档同级。
+> 需要挂到某个父节点下时，先手工 `+node-create --parent-node-token`，再把 token 填回配置。
+
+## 多仓库共享同一个 Index 导航页
+
+多个仓库（如不同项目的 monorepo）可以共用一个飞书 Index 导航页：每个仓库根目录各放一份
+`lark-wiki-sync.config.json`，`indexWikiToken` 指向同一个 Index 页即可。
+
+- 各仓库独立运行自己的 `sync:wiki`，状态文件互不干扰（都在各自仓库根目录）
+- Index 页的章节按项目维护：哪个仓库的文档更新了，就在对应项目的 `<h2>` 章节下增补 cite 链接
+- 每次同步后刷新 Index 页顶部时间戳；只检查、更新本仓库管理的项目章节，其他仓库/团队的章节不动
+- 新仓库接入 = 新建 config（填相同 `feishuDomain` / `indexWikiToken` / `wikiSpaceId`）+ 在 Index 页新增项目章节
 
 ## Index 导航页维护
 
@@ -381,7 +436,9 @@ Card 2.0 卡片 JSON 结构（灰色块分区，数字按功能着色）：
 
 1. 从 cwd 向上查找 `lark-wiki-sync.config.json`
 2. 对每个文档条目：
-   - 读取 Markdown 文件，将第一行 `# xxx` 替换为 `# {title 或 name}`
+   - 读取 Markdown 文件，剥离顶部 YAML frontmatter（`--- ... ---`，Apifox 导出等常见），换行符归一化为 LF
+   - 首个 `# xxx` 行替换为 `# {title 或 name}`；文档没有 H1 时在顶部补 `# {title 或 name}`
+   - `wikiToken` 为空的条目：带 `--create-nodes` 时先 `wiki +node-create` 建节点并回写配置，否则跳过
    - 对处理后的内容（**不含时间戳标记行**，换行符已归一化为 LF）计算 sha256 哈希
    - 与状态文件中记录的哈希对比：内容与 wikiToken 均未变化则跳过，不发任何 API 请求
    - 在标题后插入引用块：`<blockquote>本文档由 AI 助手自动同步 · 最后更新于 {时间}</blockquote>`
