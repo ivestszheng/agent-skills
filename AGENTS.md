@@ -55,3 +55,40 @@ feat(qianji): 新增预算执行分析
 - 解析预算表并计算执行率
 - 报告中新增月度对比区块
 ```
+
+## Agent 维护协议（2026-12-17 起，对齐 llm-wiki 的维护方式）
+
+本仓库由 AI agent 自主维护：日常改动不必逐次请示，改完自己校验、提交、推送，做完如实汇报。
+
+### 执行边界
+
+- **可直接做**：新增 / 修改 Skill、改脚本与文档、跑校验、commit、push
+- **先问用户**：删除 Skill、改已发布 Skill 的对外契约（配置字段语义变更、脚本参数破坏性调整）、force push、改写已推送历史
+- 其余情况自行决定，把判断依据写进提交信息留痕；只在「重要且不确定」时 cue 用户
+
+### 提交与署名
+
+- 提交信息一律中文（见上一节）
+- **署名区分**（区分机器生成 vs 人工）：
+  - agent 代跑（含定时任务）→ bot 身份：
+    ```
+    git -c user.name="agent-skills-bot" \
+        -c user.email="ivestszheng+agent-skills-bot@users.noreply.github.com" \
+        commit -m "..."
+    ```
+  - 用户亲手操作 → 用户身份（`无声2017`），即仓库默认 git config
+- 推送仍用本机 SSH key（`git@github.com:ivestszheng/agent-skills.git`），认证不变、只变 commit 作者
+- **默认全自动 push**，不等用户确认。push 前必跑校验，避免 CI 挂：
+  ```bash
+  node scripts/validate-skills.mjs              # 全量
+  node scripts/validate-skills.mjs <skill-name> # 只校验改动的 Skill
+  ```
+- push 后 CI（`.github/workflows/release.yml`）会自动 bump 本次改动到的 Skill 版本号并回推 `main`；本地已手动 bump 过的会被幂等跳过，不会重复 bump
+
+### 版本号
+
+改动某个 Skill 时，在该 Skill 的 `SKILL.md` frontmatter 里手动 bump `version`：`fix:` → patch，`feat:` → minor，`BREAKING CHANGE` / `feat!:` → major（版本低于 `1.0.0` 时降级为 minor）。拿不准用 `pnpm skill:bump -- --dry-run` 预览，`pnpm skill:check` 查「改了 Skill 却没 bump」。
+
+### 定时任务
+
+若本仓库挂了定时维护任务，执行结果按用户全局约定通过飞书 bot（chatId `oc_f5be824b9ef43618716c8612e3ba019b`）发送。
