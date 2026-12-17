@@ -1,0 +1,11 @@
+{
+  "_comment": "SkillHub 自动发布白名单。只有列在这里的 skill 会被 release.yml 发布；新增 skill 默认不发，需手动加进来。判定规则见 scripts/publish-skills.mjs：本地 version 高于线上已发布版本才发。",
+  "host": "https://api.skillhub.cn",
+  "owner": "indiv-ivestszheng",
+  "skills": [
+    "lark-wiki-sync",
+    "qianji",
+    "tdesign-miniprogram",
+    "tdesign-miniprogram-chat"
+  ]
+}

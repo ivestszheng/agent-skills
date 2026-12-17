@@ -42,6 +42,28 @@
 
 标准明确「未知顶层字段会被忽略」，因此 SkillHub 专有字段与标准字段可以共存，不影响其他客户端加载。**`version` 必须写在顶层**——`bump-skill-versions.mjs` 只匹配顶层 `version:` 行，写进 `metadata` 会导致自动 bump 失效。
 
+## SkillHub 发布
+
+推送到 `main` 后，`.github/workflows/release.yml` 的 `publish` job 会把**白名单内、且本地版本高于线上**的 skill 发到 skillhub.cn。
+
+- **白名单**：根目录 `skillhub.publish.json` 的 `skills` 数组。**不在白名单里的 skill 永远不发布**——新增 skill 默认不发，需手动加进去。
+- **判定**：`scripts/publish-skills.mjs` 查 skillhub 搜索接口取线上版本，本地 `version` 不高于它就跳过。因此**重跑、补发、CI 重试都安全**，不会因「version 不高于线上版本」而失败。
+- **归属校验**：配置里的 `owner` 用于比对线上 slug 的命名空间，撞到他人 slug 直接失败而不是等服务端返 409。
+- **凭据**：仓库 secret `SKILLHUB_KEY`（skillhub.cn 个人中心的 `skh_` token）。缺失时 publish job 直接报错退出，**不会静默跳过**。
+- **发布 ≠ 上架**：`skillhub publish` 提交后进入平台审核，审核通过才对外可见。
+
+### 本地手动发布
+
+```bash
+node scripts/publish-skills.mjs --list      # 只看判定结果，不调用 CLI
+node scripts/publish-skills.mjs --dry-run   # 判定 + 本地预检，不真发
+node scripts/publish-skills.mjs             # 正式发布
+node scripts/publish-skills.mjs --skill lark-wiki-sync   # 只处理指定 skill
+```
+
+CLI 装在 `~/.local/bin/skillhub`，安装：`curl -fsSL https://skillhub.cn/install/install.sh | bash -s -- --cli-only`。
+登录：`skillhub login --key skh_xxx --host https://api.skillhub.cn`，用 `skillhub auth whoami` 验证。
+
 ## Git 提交信息
 
 **所有 git 提交信息必须使用中文**，包括：
@@ -62,8 +84,8 @@ feat(qianji): 新增预算执行分析
 
 ### 执行边界
 
-- **可直接做**：新增 / 修改 Skill、改脚本与文档、跑校验、commit、push
-- **先问用户**：删除 Skill、改已发布 Skill 的对外契约（配置字段语义变更、脚本参数破坏性调整）、force push、改写已推送历史
+- **可直接做**：新增 / 修改 Skill、改脚本与文档、跑校验、commit、push；push 后白名单内 skill 的 SkillHub 发布由 CI 自动完成，无需请示
+- **先问用户**：删除 Skill、改已发布 Skill 的对外契约（配置字段语义变更、脚本参数破坏性调整）、force push、改写已推送历史，以及**把一个从未发布过的 skill 加进 `skillhub.publish.json`**（等于首次对外公开）
 - 其余情况自行决定，把判断依据写进提交信息留痕；只在「重要且不确定」时 cue 用户
 
 ### 提交与署名

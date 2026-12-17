@@ -1,9 +1,10 @@
-name: Skill Version
+name: Skill Version & Publish
 
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -55,3 +56,52 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           branch: ${{ github.ref }}
+
+  publish:
+    name: Publish to SkillHub
+    needs: bump
+    runs-on: ubuntu-latest
+    steps:
+      # 必须显式 ref: main —— github.sha 是触发本次运行的提交，不含 bump job 回推的版本号提交
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check SKILLHUB_KEY
+        env:
+          SKILLHUB_KEY: ${{ secrets.SKILLHUB_KEY }}
+        run: |
+          if [ -z "$SKILLHUB_KEY" ]; then
+            echo "::error::未配置仓库 secret SKILLHUB_KEY，无法发布到 SkillHub。"
+            echo "到 skillhub.cn 个人中心复制 skh_ 开头的 Token，"
+            echo "加到 GitHub 仓库 Settings → Secrets and variables → Actions，secret 名必须是 SKILLHUB_KEY。"
+            exit 1
+          fi
+
+      - name: Install skillhub CLI
+        run: |
+          curl -fsSL https://skillhub.cn/install/install.sh | bash -s -- --cli-only
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/skillhub" --version
+
+      - name: Login to SkillHub
+        env:
+          SKILLHUB_KEY: ${{ secrets.SKILLHUB_KEY }}
+          SKILLHUB_SKIP_SELF_UPGRADE: "true"
+        run: |
+          "$HOME/.local/bin/skillhub" login --key "$SKILLHUB_KEY" --host https://api.skillhub.cn
+          "$HOME/.local/bin/skillhub" auth whoami
+
+      # 判定规则在脚本里：本地 version 高于线上已发布版本才发，所以重跑不会重复发布
+      - name: Publish skills
+        env:
+          SKILLHUB_SKIP_SELF_UPGRADE: "true"
+        run: node scripts/publish-skills.mjs
