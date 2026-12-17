@@ -3,12 +3,12 @@ name: lark-wiki-sync
 description: >
   通过 lark-cli 将本地 Markdown 文档（CHANGELOG、README、技术文档等）批量同步到飞书知识库 wiki 文档。
   以 bot 身份写入，支持 monorepo 多文档、多仓库共享同一 Index 导航页、
-  wikiToken 为空时自动创建 wiki 节点。涉及 lark-wiki-sync.config.json、
-  sync:wiki、飞书文档同步、wiki token 时使用。
+  wikiToken 为空时自动创建 wiki 节点，以及按项目把变更通知路由到不同飞书群（多对多）。
+  涉及 lark-wiki-sync.config.json、sync:wiki、飞书文档同步、wiki token、通知群路由时使用。
 slug: lark-wiki-sync
 displayName: 飞书文档同步
-summary: 通过 lark-cli 把本地 Markdown 文档批量同步到飞书知识库 wiki 文档，支持自动建节点
-version: 0.2.0
+summary: 通过 lark-cli 把本地 Markdown 文档批量同步到飞书知识库，支持自动建节点与按项目分群通知
+version: 0.3.0
 license: MIT
 tags: [飞书, 知识库, 文档同步, wiki, lark]
 homepage: https://github.com/ivestszheng/agent-skills/tree/main/skills/lark-wiki-sync
@@ -24,6 +24,7 @@ homepage: https://github.com/ivestszheng/agent-skills/tree/main/skills/lark-wiki
 - 用户新增了文档，需要配置飞书同步
 - 用户要批量接入一批新文档（脚本可自动创建 wiki 节点并回写 token）
 - 多个仓库共享同一个 Index 导航页，需要分别维护
+- 用户要把不同项目的变更通知发到不同的飞书群（按项目分群通知）
 - 用户提到 `lark-wiki-sync.config.json` 或 `sync:wiki`
 - 飞书文档权限问题导致同步失败
 
@@ -68,6 +69,7 @@ homepage: https://github.com/ivestszheng/agent-skills/tree/main/skills/lark-wiki
 .agents/skills/lark-wiki-sync/
 ├── SKILL.md                              # 本文档
 ├── scripts/sync-wiki.mjs                 # 同步脚本（通用）
+├── scripts/notify-plan.mjs               # 通知路由脚本：算出「哪个群收哪些文档」
 └── lark-wiki-sync.config.template.json   # 配置模板
 ```
 
@@ -87,7 +89,16 @@ your-project/
 {
   "feishuDomain": "your-tenant.feishu.cn",
   "wikiSpaceId": "7624067608937090012",
-  "notifyChatIds": ["oc_xxxxxxxxxxxxxxxx"],
+  "notify": {
+    "defaultChatIds": ["oc_xxxxxxxxxxxxxxxx"],
+    "routes": [
+      {
+        "name": "项目 A",
+        "match": ["apps/project-a/**"],
+        "chatIds": ["oc_yyyyyyyyyyyyyyyy"]
+      }
+    ]
+  },
   "docs": [
     {
       "name": "文档显示名",
@@ -98,7 +109,8 @@ your-project/
       "name": "README",
       "path": "README.md",
       "wikiToken": "",
-      "title": "项目说明文档"
+      "title": "项目说明文档",
+      "notify": false
     }
   ]
 }
@@ -108,11 +120,18 @@ your-project/
 |------|------|------|
 | `feishuDomain` | 是 | 飞书租户域名（如 `xxx.feishu.cn`） |
 | `wikiSpaceId` | 用 `--create-nodes` 时必填 | 知识库 space_id；`wikiToken` 为空的条目据此自动创建节点。可用 `lark-cli wiki +space-list` 或 `+node-get` 已有节点查询 |
-| `notifyChatIds` | 否 | 通知群聊的 chat_id 数组（`oc_xxx`），可配置多个。配置后，每次有文档实际更新时，AI 会总结变更并发送摘要到这些群。留空数组 `[]` 则不通知 |
+| `notify.defaultChatIds` | 否 | **缺省群**：没被任何 route 命中的文档发到这些群。留空则未命中的文档不通知（会在 `notify-plan.mjs` 输出里列进 `unrouted`） |
+| `notify.routes[]` | 否 | **项目 → 群** 绑定，按 `match` 通配符匹配文档路径。命中即独占，不再发缺省群 |
+| `notify.routes[].name` | 建议 | 路由名，便于排查和读通知计划 |
+| `notify.routes[].match` | 是 | 通配符数组，匹配 `docs[].path`。`**/` 匹配任意层级前缀（含零层），结尾 `**` 匹配任意内容，`*` 不跨路径段 |
+| `notify.routes[].chatIds` | 是 | 目标群 chat_id 数组（`oc_xxx`）。一个项目发多个群就多写几个 |
 | `docs[].name` | 是 | 显示名，用于日志输出和默认文档标题；也是自动建节点时的节点标题 |
 | `docs[].path` | 是 | 相对于项目根目录的 Markdown 文件路径 |
 | `docs[].wikiToken` | 否 | 飞书 wiki 节点 token（URL 中 `/wiki/` 后的部分）。留空 `""` 表示待创建：配合 `--create-nodes` 自动建节点并回写；不带该参数则跳过 |
 | `docs[].title` | 否 | 文档标题，默认使用 `name` 的值 |
+| `docs[].notify` | 否 | 是否参与群通知。未填写时按约定：**路径以 `CHANGELOG.md` 结尾才通知，其余文档静默**。`true` 强制通知，`false` 强制静默 |
+
+> **兼容旧配置**：顶层 `notifyChatIds` 仍可用，会被当作 `notify.defaultChatIds`，但 `notify-plan.mjs` 会提示废弃。新配置请一律用 `notify`。
 
 ## 接入步骤
 
@@ -133,7 +152,8 @@ cp .agents/skills/lark-wiki-sync/lark-wiki-sync.config.template.json lark-wiki-s
 ```json
 {
   "scripts": {
-    "sync:wiki": "node .agents/skills/lark-wiki-sync/scripts/sync-wiki.mjs"
+    "sync:wiki": "node .agents/skills/lark-wiki-sync/scripts/sync-wiki.mjs",
+    "notify:plan": "node .agents/skills/lark-wiki-sync/scripts/notify-plan.mjs"
   }
 }
 ```
@@ -155,6 +175,23 @@ pnpm sync:wiki -- --force
 
 # 自动为 wikiToken 为空的条目创建 wiki 节点（回写 config）并同步
 pnpm sync:wiki -- --create-nodes
+
+# 结果以 JSON 输出到 stdout（人读日志走 stderr），供通知路由消费
+pnpm sync:wiki -- --json
+```
+
+```bash
+# 查看完整路由计划：哪些文档启用通知、分别发到哪个群
+pnpm notify:plan
+
+# 只看本次同步成功的文档
+pnpm notify:plan -- --synced apps/a/CHANGELOG.md,apps/b/CHANGELOG.md
+
+# 只校验配置（chat_id 格式、route 冲突、缺省群缺失等）
+pnpm notify:plan -- --check
+
+# 人类可读输出
+pnpm notify:plan -- --format table
 ```
 
 ### 5. 批量接入新文档（自动建节点）
@@ -190,9 +227,9 @@ pnpm sync:wiki -- --create-nodes
 
 当用户说"同步文档到飞书"时，AI 应执行以下三步：
 
-1. **运行 `pnpm sync:wiki`** - 同步所有 Markdown 文档（增量：未变化的自动跳过）
+1. **运行 `pnpm sync:wiki -- --json`** - 同步所有 Markdown 文档（增量：未变化的自动跳过），把 JSON 结果存下来供下一步用
 2. **更新 Index 导航页** - 仅当本次有实际同步（输出中"成功"数量 > 0）时执行：更新顶部时间戳，并检查项目信息是否需要变更；全部"未变化"时跳过此步
-3. **总结变更并通知群聊** - 仅当本次有实际同步（"成功"数量 > 0）且配置了 `notifyChatIds` 时执行：AI 总结本次更新的文档内容，发送摘要到配置的群聊；详见下方「总结变更并通知群聊」
+3. **按群分发通知卡片** - 仅当本次有实际同步（"成功"数量 > 0）且存在启用通知的文档时执行：用 `notify-plan.mjs` 算出「哪个群收哪些文档」，逐群组装卡片并发送；详见下方「按群分发通知卡片」
 
 ### 更新 Index 页时间戳
 
@@ -226,32 +263,54 @@ Index 页的 wikiToken 记录在配置文件中：
 }
 ```
 
-## 总结变更并通知群聊
+## 按群分发通知卡片
 
-当配置文件中有 `notifyChatIds`（非空数组）且本次有文档实际更新（同步成功数量 > 0）时，同步完成后 AI 需总结本次变更并发送摘要到配置的群聊。全部"未变化"时跳过此步。
+同步完成后，把本次变更按「项目 → 群」的路由分发成**多张卡片**，每个群只收自己项目的变更。
+通知是**多对多**的：一个群可以收多个项目的变更，一个项目的文档也可以同时发多个群。
 
 > **关键概念**：同步"成功"仅表示内容哈希与状态文件不同，可能因状态文件丢失/重置导致全量重新同步，不代表文档近期有实际修改。必须用 git 验证哪些文档真正被修改过，只对有实际变更的文档生成摘要。
 
+### 哪些文档会通知
+
+默认**只有 `CHANGELOG.md` 参与通知**，其余文档同步后静默。需要例外时在 `docs[]` 条目上写 `notify`：
+
+| `docs[].notify` | 行为 |
+|---|---|
+| 未填写 | 路径以 `CHANGELOG.md` 结尾 → 通知；否则静默 |
+| `true` | 强制通知（哪怕不是 CHANGELOG） |
+| `false` | 强制静默（哪怕是 CHANGELOG） |
+
+### 发到哪个群
+
+优先级从高到低，**命中即止、独占**：
+
+| 优先级 | 规则 | 说明 |
+|---|---|---|
+| 1 | `notify.routes[].chatIds` | 按 `match` 通配符匹配文档路径，命中项目群 |
+| 2 | `notify.defaultChatIds` | 缺省群，兜住没被任何 route 命中的文档 |
+
+- 命中 route 的文档**不会**再发一份到缺省群
+- 要让某群同时收多个项目：把多条 route 的 `chatIds` 指向同一个 chat_id
+- 要让一个项目发多个群：给它的 route 配多个 chat_id
+- `match` 通配符：`**/` 匹配任意层级前缀（含零层），结尾 `**` 匹配任意内容，`*` 不跨路径段
+
 ### 前置条件
 
-- **bot 已加入所有目标群**：bot 通过 OpenAPI 发送消息时，必须已是每个目标群的成员，否则对应群发送失败
-- **目标群 chat_id**：即 `notifyChatIds` 中的每一项，格式 `oc_xxx`
-
-### 获取群 chat_id
-
-若只知道群名，可用 lark-im 查询 chat_id：
-
-```bash
-# 按群名搜索
-lark-cli im +chat-search --query "群名关键词" --as user
-# 或列出 bot 已加入的群
-lark-cli im +chat-list --as bot
-```
+- **bot 已加入所有目标群**：否则对应群发送失败。配置前先用 `lark-cli im +chat-list --as bot` 核对
+- **目标群 chat_id**：格式 `oc_` 加 32 位十六进制。只知道群名时按名查：
+  ```bash
+  lark-cli im +chat-search --query "群名关键词" --as user   # 按群名搜
+  lark-cli im +chat-list --as bot                          # 列出 bot 已加入的群
+  ```
 
 ### 通知流程
 
 1. **同步前读取状态**：运行 `pnpm sync:wiki` 前，先读取 `lark-wiki-sync.state.json`，记录每个文档的 `syncedAt`。若状态文件不存在，说明是首次同步，同步完成后跳过通知（无法判断哪些是实际变更）
-2. **确定已同步的文档**：从 `pnpm sync:wiki` 输出中解析 `ok     {name} - 同步成功` 行，得到本次同步成功的文档列表
+2. **确定已同步的文档**：用 `--json` 跑同步，stdout 只有机器可读结果（人读日志走 stderr），可直接重定向：
+   ```bash
+   pnpm sync:wiki -- --json > /tmp/sync-result.json 2>/dev/null
+   ```
+   取 `results[]` 中 `status === "ok"` 的条目，得到本次同步成功的文档 `path`
 3. **用 git 验证实际变更**：对每个同步成功的文档，用 git 检查自上次同步时间以来是否有实际提交：
    ```bash
    # 查看文件自上次同步时间以来的提交记录
@@ -259,51 +318,58 @@ lark-cli im +chat-list --as bot
    ```
    - 无提交记录 → 内容未实际变化（状态丢失导致重新同步），**跳过该文档**
    - 有提交记录 → 确认有实际变更，纳入摘要
-4. **读取并总结变更**：仅对确认有实际变更的文档，读取本地 Markdown 文件，生成简洁的中文摘要
+4. **算路由计划**：把确认有变更的文档路径交给脚本，得到「哪个群收哪些文档」：
+   ```bash
+   node .agents/skills/lark-wiki-sync/scripts/notify-plan.mjs \
+     --synced apps/project-a/CHANGELOG.md,apps/project-b/CHANGELOG.md
+   ```
+   输出结构：
+   - `chats[]`：每项含 `chatId`、命中的 `route`（缺省群为 `null`）、`docs[]`（含 `name` / `path` / `wikiToken` / `url`）
+   - `unrouted[]`：启用通知但没有目标群的文档（route 没配 chatIds，或缺省群为空）
+   - `silent[]`：本次判定为静默、不发通知的文档
+   - `warnings[]`：chat_id 格式非法、route 冲突、`--synced` 有未匹配项等
+
+   **不要自己推断路由**，一律以脚本输出为准。`unrouted` 非时要先补配置再继续。
+5. **读取并总结变更**：仅对确认有实际变更的文档，读取本地 Markdown 文件，生成简洁的中文摘要
    - CHANGELOG 类文档：聚焦最新版本条目，提炼新增 / 修复 / 优化等要点
    - 其他文档：概述本次主要变更内容
-5. **组装摘要消息**：使用 **Card 2.0** 卡片（`"schema": "2.0"`），结构包含四个模块（均为灰色背景块 `background_style: "grey"`）：
-   - **统计块**（顶部 4 列 `column_set`）：统计本次更新的关键数字，数字用 `text_size: "heading"` + 指定颜色，标签用 `text_color: "grey"`。四项及颜色：
+6. **逐群组装卡片**：对 `chats[]` 里每个群**单独**生成一张 Card 2.0 卡片（`"schema": "2.0"`），只含该群的文档。结构包含四个模块（均为灰色背景块 `background_style: "grey"`）：
+   - **统计块**（顶部 4 列 `column_set`）：统计本次更新的关键数字，数字用 `text_size: "heading"` + 指定颜色，标签用 `text_color: "grey"`。**四个数字按该群自己的文档重算，不要复用全局数字**。四项及颜色：
      | 统计项 | 数字颜色 | 说明 |
      |--------|----------|------|
-     | 更新文档 | `blue` | 本次实际更新的文档数 |
-     | 版本发布 | `violet` | 本次涉及的版本发布数 |
+     | 更新文档 | `blue` | 该群本次收到的文档数 |
+     | 版本发布 | `violet` | 这些文档涉及的版本发布数 |
      | 新增功能 | `green` | 变更中的新增功能数 |
      | Bug 修复 | `orange` | 变更中的修复数 |
-   - **概览块**（`column_set` 单列）：标题 `**文档更新概览**` + 一段中文概述，总结本次同步的范围和主要内容
+   - **概览块**（`column_set` 单列）：标题 `**文档更新概览**` + 一段中文概述，只覆盖该群的文档
    - **详情块**（`column_set` 单列）：标题 `**文档更新详情**`，每个文档用 `**{docs[].name}**` + 版本号 badge（`` `{版本号}` ``）作为小标题，下方列变更要点（控制在 3~6 条以内）
-   - **链接块**（`column_set` 单列）：标题 `**文档链接**`，列出所有已更新文档的飞书链接 + Index 导航页链接
+   - **链接块**（`column_set` 单列）：标题 `**文档链接**`，列出该群收到的文档飞书链接 + Index 导航页链接
    - 文档链接的显示文本**必须使用 `lark-wiki-sync.config.json` 中 `docs[].name` 的原值**，不得缩写或改写
    - 链接 URL 格式：`https://{feishuDomain}/wiki/{wikiToken}`；Index 页：`https://{feishuDomain}/wiki/{indexWikiToken}`
+   - 卡片标题带上项目名便于识别（如「OCDP 版本变更摘要」）；一个群收多个项目时用「文档更新摘要」
    - 末尾加灰色脚注：`<font color='grey'>由 AI 同步并发送</font>`
-6. **展示摘要待用户确认**：将组装好的摘要内容展示给用户，等待用户确认后再发送
-7. **发送到所有配置群**：用户确认后，对 `notifyChatIds` 中每个 chat_id 各发一条。
+7. **展示全部卡片待用户确认**：把所有群的卡片内容一起展示，每张标明发到哪个群（群名或 chat_id），等用户确认后再发
+8. **逐群发送**：用户确认后，对 `chats[]` 里每个群各发一条：
+   ```bash
+   # 卡片 JSON 先写成无 BOM UTF-8 文件，再用 @file 传入，避免命令行引号转义问题
+   lark-cli im +messages-send \
+     --chat-id oc_xxxxxxxxxxxxxxxx \
+     --msg-type interactive \
+     --content @/tmp/card-project-a.json \
+     --as bot
+   ```
+   返回 `ok: true` 即成功，`data.message_id` 为消息 ID（记下来便于撤回）。
 
-   > **发送方式**：不使用 lark-cli，直接调用飞书 OpenAPI。用 bot 的 `app_id` / `app_secret` 获取 `tenant_access_token`，再 POST 到 `/open-apis/im/v1/messages?receive_id_type=chat_id`，`receive_id` 放 body。优先使用 Card 2.0 卡片（`msg_type: "interactive"`）。
-   >
-   > **Windows/PowerShell 发送**（已验证）：将 Card 2.0 JSON 和发送脚本分别写入文件，避免命令行引号问题：
-   > ```powershell
-   > # 1. 将 Card 2.0 JSON 写入 tmp-card.json
-   > # 2. 发送脚本 tmp-send.ps1：
-   > $cardJson = [System.IO.File]::ReadAllText("$PSScriptRoot\tmp-card.json", [System.Text.Encoding]::UTF8)
-   > $tokenBody = @{ app_id = "<bot_app_id>"; app_secret = "<bot_app_secret>" } | ConvertTo-Json -Compress
-   > $tokenResp = Invoke-RestMethod -Uri "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal" -Method Post -ContentType "application/json; charset=utf-8" -Body $tokenBody
-   > $token = $tokenResp.tenant_access_token
-   > $msgBody = @{ receive_id = "<notifyChatId>"; msg_type = "interactive"; content = $cardJson } | ConvertTo-Json -Depth 20 -Compress
-   > $headers = @{ Authorization = "Bearer $token" }
-   > $resp = Invoke-RestMethod -Uri "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id" -Method Post -ContentType "application/json; charset=utf-8" -Headers $headers -Body $msgBody
-   > # resp.code == 0 表示成功，resp.data.message_id 为消息 ID
-   > # 3. 发送后清理临时文件
-   > ```
    > 要点：
    > - Card 2.0 **不支持** `action`（按钮）、`note` 等旧标签，改用 `markdown` 链接和 `<font>` 替代
    > - `column` 的 `background_style: "grey"` 实现灰色背景块效果
-   > - 文件必须**无 BOM UTF-8** 写入（用 `[System.IO.File]::ReadAllText` / `WriteAllText` + `UTF8Encoding $false`）
-   > - **撤回消息**：POST 到 `/open-apis/im/v1/messages/{message_id}` （DELETE 方法），header 带 `Authorization: Bearer {token}`
+   > - 发送前可先加 `--dry-run` 看请求形状（不会真正发出，也不校验 bot 是否在群里）
+   > - **撤回消息**：`lark-cli im messages delete --message-id om_xxx --as bot --yes`（高风险操作，须用户确认后才加 `--yes`）
+   > - 某个群发送失败（如 bot 不在群里）时，继续发其余群，最后如实汇报哪个群失败、原因是什么
 
 ### 示例卡片
 
-Card 2.0 卡片 JSON 结构（灰色块分区，数字按功能着色）：
+下面是**单个群**收到的卡片结构（灰色块分区，数字按功能着色）。每个群一张，内容只覆盖该群自己的文档：
 
 ```json
 {
@@ -429,8 +495,9 @@ Card 2.0 卡片 JSON 结构（灰色块分区，数字按功能着色）：
 }
 ```
 
-> **默认行为**：发送前必须先将摘要内容展示给用户确认，用户同意后再发送。
+> **默认行为**：发送前必须先把所有群的卡片内容展示给用户确认，用户同意后再逐群发送。
 > **文档链接名称**：链接的显示文本必须与 `lark-wiki-sync.config.json` 中 `docs[].name` 完全一致，不得缩写或改写。
+> **统计数字**：每张卡的统计块只算该群收到的文档，不能把全局数字套到每个群上。
 
 ## 脚本工作原理
 
@@ -476,4 +543,5 @@ Card 2.0 卡片 JSON 结构（灰色块分区，数字按功能着色）：
 - **Windows 兼容**：脚本在 Windows 上使用 `shell: true` 调用 lark-cli（`.cmd` 文件需要）
 - **任意文档**：不限于 CHANGELOG，任何 Markdown 文件都可以同步
 - **Index 页同步**：当配置文件有 `indexWikiToken` 且本次有文档实际更新时，同步文档后必须同时更新 Index 导航页（时间戳 + 项目信息检查）；全部未变化时跳过
-- **群聊通知**：当配置文件有 `notifyChatIds`（非空）且本次有文档实际更新时，同步后 AI 会总结变更并发送摘要到这些群；bot 需已加入每个目标群。留空数组 `[]` 则不通知
+- **群聊通知按群分发**：通知是「项目 → 群」的多对多路由。默认只有 `CHANGELOG.md` 参与通知，其余文档静默；命中 `notify.routes` 的文档独占发到项目群，未命中的落 `notify.defaultChatIds`。每个群收一张只含自己文档的卡片，统计数字按群重算。用 `notify-plan.mjs` 出计划，不要自己推断路由
+- **bot 需在群里**：配置 `chatIds` 前先用 `lark-cli im +chat-list --as bot` 确认 bot 已加入目标群，否则该群发送会失败

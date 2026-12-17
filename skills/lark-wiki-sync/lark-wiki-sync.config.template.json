@@ -1,7 +1,16 @@
 {
   "feishuDomain": "your-tenant.feishu.cn",
   "wikiSpaceId": "",
-  "notifyChatIds": [],
+  "notify": {
+    "defaultChatIds": [],
+    "routes": [
+      {
+        "name": "项目 A",
+        "match": ["apps/project-a/**"],
+        "chatIds": []
+      }
+    ]
+  },
   "docs": [
     {
       "name": "文档显示名",
@@ -12,7 +21,8 @@
       "name": "README",
       "path": "README.md",
       "wikiToken": "",
-      "title": "项目说明文档"
+      "title": "项目说明文档",
+      "notify": false
     }
   ]
 }

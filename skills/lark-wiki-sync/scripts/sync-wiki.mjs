@@ -12,6 +12,7 @@
  *   node sync-wiki.mjs --dry-run      # 预览，不实际写入
  *   node sync-wiki.mjs --force        # 忽略本地状态，强制全量同步
  *   node sync-wiki.mjs --create-nodes # wikiToken 为空的条目自动创建 wiki 节点（需配置 wikiSpaceId）
+ *   node sync-wiki.mjs --json         # 结果以 JSON 输出到 stdout（人读日志改走 stderr），供 notify-plan.mjs 等消费
  *   node sync-wiki.mjs --config custom.json  # 指定配置文件
  *
  * 增量同步：内容哈希记录在 <config>.state.json 中，未变化的文档跳过 API 调用。
@@ -107,10 +108,27 @@ const args = process.argv.slice(2)
 const dryRun = args.includes('--dry-run')
 const force = args.includes('--force')
 const createNodes = args.includes('--create-nodes')
+const jsonOut = args.includes('--json')
 const filterIndex = args.indexOf('--filter')
 const filter = filterIndex !== -1 ? args[filterIndex + 1] : null
 const configIndex = args.indexOf('--config')
 const configName = configIndex !== -1 ? args[configIndex + 1] : 'lark-wiki-sync.config.json'
+
+// --json 模式下 stdout 只留一份机器可读结果，人读日志改走 stderr
+const log = jsonOut ? (...a) => console.error(...a) : (...a) => console.log(...a)
+
+// 每个文档的处理结果，--json 模式下汇总输出
+// status: ok 同步成功 | same 内容未变化 | skip 跳过 | plan dry-run 预演 | fail 失败
+const results = []
+function record(entry, status, extra) {
+  results.push({
+    name: entry.name,
+    path: entry.path,
+    wikiToken: entry.wikiToken || '',
+    status,
+    ...extra,
+  })
+}
 
 // ---- 查找配置文件：从 cwd 向上查找 ----
 function findConfig(name) {
@@ -160,7 +178,10 @@ if (filter) {
 }
 
 if (entries.length === 0) {
-  console.log('没有匹配的条目')
+  log('没有匹配的条目')
+  if (jsonOut) {
+    console.log(JSON.stringify({ ok: true, summary: { success: 0, unchanged: 0, skipped: 0, failed: 0 }, results: [] }, null, 2))
+  }
   process.exit(0)
 }
 
@@ -175,7 +196,7 @@ if (!feishuDomain) {
 const wikiSpaceId = config.wikiSpaceId || ''
 const needsNodeCreate = entries.some((e) => !e.wikiToken)
 if (needsNodeCreate && !createNodes) {
-  console.log('提示：存在未配置 wikiToken 的条目；加 --create-nodes 可自动创建 wiki 节点')
+  log('提示：存在未配置 wikiToken 的条目；加 --create-nodes 可自动创建 wiki 节点')
 }
 if (needsNodeCreate && createNodes && !wikiSpaceId) {
   console.error('配置缺少 wikiSpaceId 字段（--create-nodes 需要知识库 space_id）')
@@ -212,7 +233,7 @@ function stripFrontmatter(raw) {
   return lines // frontmatter 未闭合，按普通内容处理
 }
 
-console.log(`共 ${entries.length} 个文档待同步${dryRun ? '（dry-run 模式）' : ''}\n`)
+log(`共 ${entries.length} 个文档待同步${dryRun ? '（dry-run 模式）' : ''}\n`)
 
 let successCount = 0
 let skipCount = 0
@@ -221,35 +242,41 @@ let failCount = 0
 
 for (const entry of entries) {
   const { name, path, title } = entry
+  let nodeCreated = false
 
   // ---- wikiToken 为空：按需自动创建节点 ----
   if (!entry.wikiToken) {
     if (!createNodes) {
-      console.log(`skip  ${name} - 未配置 wikiToken，跳过`)
+      log(`skip  ${name} - 未配置 wikiToken，跳过`)
+      record(entry, 'skip', { reason: '未配置 wikiToken' })
       skipCount++
       continue
     }
     if (dryRun) {
-      console.log(`plan  ${name} -> 将在空间 ${wikiSpaceId} 创建节点「${name}」并回写 wikiToken`)
+      log(`plan  ${name} -> 将在空间 ${wikiSpaceId} 创建节点「${name}」并回写 wikiToken`)
+      record(entry, 'plan', { reason: '待创建 wiki 节点' })
       continue
     }
-    console.log(`node  ${name} - 创建 wiki 节点 ...`)
+    log(`node  ${name} - 创建 wiki 节点 ...`)
     const { token, error } = createWikiNode(name)
     if (!token) {
-      console.log(`fail   ${name} - 创建节点失败`)
-      console.log(`       ${error}`)
+      log(`fail   ${name} - 创建节点失败`)
+      log(`       ${error}`)
+      record(entry, 'fail', { reason: '创建节点失败', detail: String(error).slice(0, 300) })
       failCount++
       continue
     }
     entry.wikiToken = token
+    nodeCreated = true
     saveConfig()
-    console.log(`ok    ${name} - 节点已创建并回写配置：${token}`)
+    log(`ok    ${name} - 节点已创建并回写配置：${token}`)
   }
 
   const wikiToken = entry.wikiToken
   const filePath = resolve(rootDir, path)
   if (!existsSync(filePath)) {
-    console.log(`skip  ${name} - ${path} 不存在，跳过`)
+    log(`skip  ${name} - ${path} 不存在，跳过`)
+    record(entry, 'skip', { reason: '文件不存在' })
     skipCount++
     continue
   }
@@ -269,7 +296,8 @@ for (const entry of entries) {
   // ---- 增量判断：内容与 wikiToken 均未变化则跳过，不发任何 API 请求 ----
   const prevState = state.docs[path]
   if (!force && prevState && prevState.contentHash === contentHash && prevState.wikiToken === wikiToken) {
-    console.log(`same   ${name} - 内容未变化，跳过`)
+    log(`same   ${name} - 内容未变化，跳过`)
+    record(entry, 'same', { reason: '内容未变化' })
     unchangedCount++
     continue
   }
@@ -303,19 +331,21 @@ for (const entry of entries) {
   const objToken = nodeJson?.data?.obj_token
 
   if (!objToken) {
-    console.log(`fail   ${name} - 无法解析文档 token (exit=${nodeExit})`)
-    console.log(`       ${nodeOutput.slice(0, 300)}`)
+    log(`fail   ${name} - 无法解析文档 token (exit=${nodeExit})`)
+    log(`       ${nodeOutput.slice(0, 300)}`)
+    record(entry, 'fail', { reason: '无法解析文档 token', detail: nodeOutput.slice(0, 300) })
     failCount++
     continue
   }
 
   if (dryRun) {
-    console.log(`plan   ${name} -> obj_token=${objToken}（${changeReason}）`)
+    log(`plan   ${name} -> obj_token=${objToken}（${changeReason}）`)
+    record(entry, 'plan', { reason: changeReason, objToken })
     continue
   }
 
   // ---- 同步文档 ----
-  console.log(`sync   ${name} ...`)
+  log(`sync   ${name} ...`)
   const { output: updateOutput } = runLarkCli([
     'docs', '+update',
     '--doc', objToken,
@@ -330,24 +360,37 @@ for (const entry of entries) {
   const resultStatus = updateJson?.data?.result || 'unknown'
 
   if (ok && resultStatus === 'success') {
-    console.log(`ok     ${name} - 同步成功`)
+    log(`ok     ${name} - 同步成功`)
+    record(entry, 'ok', { reason: changeReason, nodeCreated, syncedAt: syncTime })
     successCount++
     // 仅在同步成功后记录状态，失败时保留旧状态以便下次重试
     state.docs[path] = { contentHash, wikiToken, syncedAt: syncTime }
     stateDirty = true
   } else {
-    console.log(`fail   ${name} - 同步失败 (${resultStatus})`)
-    console.log(`       ${updateOutput.slice(0, 300)}`)
+    log(`fail   ${name} - 同步失败 (${resultStatus})`)
+    log(`       ${updateOutput.slice(0, 300)}`)
+    record(entry, 'fail', { reason: `同步失败 (${resultStatus})`, detail: updateOutput.slice(0, 300) })
     failCount++
   }
 }
 
 if (stateDirty && !dryRun) {
   writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n', 'utf-8')
-  console.log(`\n状态已写入 ${statePath}`)
+  log(`\n状态已写入 ${statePath}`)
 }
 
-console.log(`\n完成：成功 ${successCount}，未变化 ${unchangedCount}，跳过 ${skipCount}，失败 ${failCount}`)
+log(`\n完成：成功 ${successCount}，未变化 ${unchangedCount}，跳过 ${skipCount}，失败 ${failCount}`)
+
+if (jsonOut) {
+  console.log(JSON.stringify({
+    ok: failCount === 0,
+    dryRun,
+    config: configPath,
+    summary: { success: successCount, unchanged: unchangedCount, skipped: skipCount, failed: failCount },
+    results,
+  }, null, 2))
+}
+
 if (failCount > 0) {
   process.exit(1)
 }
